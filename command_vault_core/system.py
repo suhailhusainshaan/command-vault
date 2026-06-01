@@ -87,7 +87,7 @@ def run_shell(command_text: str) -> int:
     start = time.time()
     console.print(Panel(f"[cyan]{command_text}[/cyan]", title="Running", border_style="green"))
     shell = shell_path()
-    status = subprocess.call([shell, "-lc", command_text])
+    status = subprocess.call([shell, "-ic", command_text])
     elapsed = time.time() - start
     if elapsed >= 0.5:
         console.print(f"[dim]Done in {elapsed:.1f}s[/dim]")
