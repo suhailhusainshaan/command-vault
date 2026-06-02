@@ -93,7 +93,7 @@ def get_theme_colors() -> dict:
     base = {
         "title": "bold #00d7ff",
         "border": "#00d7ff",
-        "search_bg": "bg:#005f5f",
+        "search_bg": "",
         "search_fg": "bold #ffffff",
         "selected": "reverse",
         "item": "",
@@ -107,7 +107,7 @@ def get_theme_colors() -> dict:
         "preview_body": "",
         "help": "#888888",
         "groups_header": "",
-        "cursor": "bold #00ff00 bg:#005f5f",
+        "cursor": "bold #00ff00",
     }
     if theme == "minimal":
         base.update({"border": "#555555", "title": "bold", "search_bg": "", "search_fg": "", "selected": "bold", "badge": "#888888", "favorite": "#aaaaaa", "preview_border": "#888888", "cursor": "bold #aaaaaa"})
@@ -119,8 +119,8 @@ def build_style(colors: dict) -> Style:
     return Style.from_dict({
         "title": colors["title"],
         "border": colors["border"],
-        "search": f"{colors['search_fg']} {colors['search_bg']}",
-        "search.focused": f"{colors['search_fg']} {colors['search_bg']}",
+        "search": f"noinherit {colors['search_fg']} {colors['search_bg']}".strip(),
+        "search.focused": f"noinherit {colors['search_fg']} {colors['search_bg']}".strip(),
         "selected": colors["selected"],
         "item": colors["item"],
         "nav": colors["nav"],
@@ -539,7 +539,9 @@ def search_picker(commands: list[CommandVaultCommand], title: str) -> CommandVau
         tokens.append(("class:border", "│"))
         tokens.append(("class:search", " 🔍 "))
         if query:
-            display_text = short_text(query, search_w - 2)
+            display_text = query
+            if len(display_text) > search_w - 2:
+                display_text = display_text[-(search_w - 2):]
             fill_len = search_w - 1 - len(display_text)
             tokens.append(("class:search", display_text))
             tokens.append(("class:cursor", "┃"))
@@ -586,7 +588,8 @@ def search_picker(commands: list[CommandVaultCommand], title: str) -> CommandVau
                     actual_idx = start_index + idx
                     ptr = "▸ " if actual_idx == selected_index else "  "
                     sty = "class:selected" if actual_idx == selected_index else "class:item"
-                    tokens.append((sty, f"  {ptr}{item_label(item)}\n"))
+                    number_prefix = f"{actual_idx + 1}. " if actual_idx < 9 else "   "
+                    tokens.append((sty, f"  {ptr}{number_prefix}{item_label(item)}\n"))
 
         tokens.extend(build_footer_tokens(box_w, lines, "search"))
         return tokens
@@ -699,6 +702,14 @@ def search_picker(commands: list[CommandVaultCommand], title: str) -> CommandVau
     def _profile_shortcut(event):
         event.app.exit(result=("__profile__", None))
 
+    @kb.add(Keys.ControlSpace, eager=True)
+    def _control_space(event):
+        nonlocal query, selected_index, current_peek_path, start_index
+        query = "./"
+        current_peek_path = None
+        selected_index = 0
+        start_index = 0
+
     @kb.add(Keys.ControlJ, eager=True)
     def _run_raw_shortcut(event):
         raw_cmd = raw_command_text()
@@ -731,6 +742,17 @@ def search_picker(commands: list[CommandVaultCommand], title: str) -> CommandVau
         nonlocal query, selected_index, current_peek_path, start_index
         char = event.data
         if char and char.isprintable():
+            if not query.strip() and char.isdigit() and '1' <= char <= '9':
+                idx = int(char) - 1
+                its = visible_items()
+                if idx < len(its):
+                    selected = its[idx]
+                    if isinstance(selected, tuple):
+                        if selected[1] != "__error__":
+                            event.app.exit(result=selected[1])
+                    else:
+                        event.app.exit(result=selected)
+                    return
             query += char
             current_peek_path = None
             selected_index = 0
@@ -850,7 +872,9 @@ def command_picker(commands: list[CommandVaultCommand], title: str) -> int:
         tokens.append(("class:border", "│"))
         tokens.append(("class:search", " 🔍 "))
         if query:
-            display_text = short_text(query, search_w - 2)
+            display_text = query
+            if len(display_text) > search_w - 2:
+                display_text = display_text[-(search_w - 2):]
             fill_len = search_w - 1 - len(display_text)
             tokens.append(("class:search", display_text))
             tokens.append(("class:cursor", "┃"))
@@ -1078,15 +1102,16 @@ def group_picker(commands: list[CommandVaultCommand], title: str = "Select a com
             actual_idx = start_index + idx
             ptr = "▸ " if actual_idx == selected_index else "  "
             sty = "class:selected" if actual_idx == selected_index else ("class:item" if isinstance(item, tuple) is False else "class:nav")
+            number_prefix = f"{actual_idx + 1}. " if actual_idx < 9 else "   "
             if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], list):
                 name, items_in_group = item
                 icon = items_in_group[0].icon if items_in_group else ""
                 label = f"{icon} {name}  ({len(items_in_group)} commands)"
-                line = short_text(f"{ptr}{label}", box_w - 4)
+                line = short_text(f"{ptr}{number_prefix}{label}", box_w - 4)
                 tokens.append((sty, f"  {line}\n"))
             else:
                 label = item[0]
-                line = short_text(f"{ptr}{label}", box_w - 4)
+                line = short_text(f"{ptr}{number_prefix}{label}", box_w - 4)
                 tokens.append((sty, f"  {line}\n"))
 
         tokens.extend(build_footer_tokens(box_w, lines, "group"))
@@ -1146,6 +1171,21 @@ def group_picker(commands: list[CommandVaultCommand], title: str = "Select a com
     @kb.add("Q", eager=True)
     def _quit_shortcut(event):
         event.app.exit(result="__quit__")
+
+    for num in range(1, 10):
+        @kb.add(str(num), eager=True)
+        def _num_press(event, num=num):
+            its = visible()
+            idx = num - 1
+            if idx < len(its):
+                selected = its[idx]
+                if isinstance(selected, tuple):
+                    if len(selected) == 2 and isinstance(selected[1], list):
+                        event.app.exit(result=selected[0])
+                    else:
+                        event.app.exit(result=selected[1])
+                else:
+                    event.app.exit(result=selected)
 
     app = Application(
         layout=Layout(HSplit([Window(FormattedTextControl(render), always_hide_cursor=False)])),
