@@ -118,6 +118,12 @@ The default UI is fully clickable and adapts to the terminal size:
 
 Keyboard still works everywhere: `/` search, `Ctrl+N` add, `e` edit, `f` favorite, `c` copy, `s` run in shell, `d` delete, `Ctrl+Q` quit.
 
+**Jump to a folder:** type `./`, `../`, `~/` or `/` in the search box, press `Ctrl+Space`, or click **📂 Browse folders**. Keep typing to filter (`./sr` → `src/`, `scripts/`). Then:
+
+- `Enter` / **⏎ cd here**: Vault stays open, now working from that folder, so the next command you run starts there. Your terminal follows when you quit.
+- **⏏ cd & quit**: closes Vault and `cd`s your terminal there.
+- `→`, `Tab` or double-click opens a folder; `←` / **← Up** goes to its parent.
+
 Opens the main menu with all your command groups.
 
 ### Keyboard Navigation

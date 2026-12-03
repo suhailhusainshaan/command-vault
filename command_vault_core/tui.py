@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from pathlib import Path
 
 from rich.markup import escape
+from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -52,13 +54,73 @@ NEW_SECTION = "__new_section__"
 # Commands that only make sense in the user's own shell (a subprocess can't change its cwd/env).
 SHELL_ONLY_RE = re.compile(r"^\s*(cd|pushd|popd|export|unset|source|\.|alias|unalias|nvm|conda\s+activate|workon)\b")
 
-ALL, FAVORITES, RECENTS, HISTORY = "@all", "@favorites", "@recents", "@history"
+ALL, FAVORITES, RECENTS, HISTORY, FOLDERS = "@all", "@favorites", "@recents", "@history", "@folders"
 SPECIAL_VIEWS = [
     (ALL, "🔎", "All commands"),
     (FAVORITES, "★", "Favorites"),
     (RECENTS, "⏱", "Recents"),
     (HISTORY, "⌛", "Shell history"),
+    (FOLDERS, "📂", "Browse folders"),
 ]
+
+# Typing one of these in the search box switches the list to a folder browser (like the classic UI).
+DIR_PREFIXES = ("/", "~", "./", "../")
+
+
+def is_dir_query(query: str) -> bool:
+    q = query.strip()
+    return q in (".", "..") or q.startswith(DIR_PREFIXES)
+
+
+def pretty_path(path: Path) -> str:
+    text, home = str(path), str(Path.home())
+    if text == home or text.startswith(home + os.sep):
+        return "~" + text[len(home):]
+    return text
+
+
+def list_dir(query: str) -> tuple[Path, list[Path], str | None, str]:
+    """Resolve a typed path into (folder, entries, error). The last path part filters entries."""
+    raw = os.path.expanduser(query.strip())
+    if raw in (".", ".."):
+        raw += "/"
+    typed = Path(raw)
+    if raw.endswith("/") or typed.is_dir():
+        folder, needle = typed, ""
+    else:
+        folder, needle = typed.parent, typed.name
+    folder = folder.resolve()
+    try:
+        entries = list(folder.iterdir())
+    except PermissionError:
+        return folder, [], "Permission denied", needle
+    except OSError:
+        return folder, [], "No such folder", needle
+    if not needle.startswith("."):
+        entries = [e for e in entries if not e.name.startswith(".")]
+    if needle:
+        entries = [e for e in entries if needle.lower() in e.name.lower()]
+
+    def is_dir(e: Path) -> bool:
+        try:
+            return e.is_dir()
+        except OSError:
+            return False
+
+    low = needle.lower()
+    # folders first, then names that start with what was typed, then alphabetical
+    entries.sort(key=lambda e: (not is_dir(e), bool(low) and not e.name.lower().startswith(low), e.name.lower()))
+    return folder, entries[:500], None, needle
+
+
+def search_path(path: Path) -> str:
+    """How a folder is written back into the search box: ./relative when under the cwd."""
+    try:
+        rel = path.resolve().relative_to(Path.cwd())
+        text = "./" if str(rel) == "." else f"./{rel}/"
+    except ValueError:
+        text = pretty_path(path).rstrip("/") + "/"
+    return text if text != "//" else "/"
 
 
 def placeholders(cmd: str) -> list[str]:
@@ -386,6 +448,7 @@ class SearchInput(Input):
     BINDINGS = [
         Binding("down", "app.focus_table", "Results", show=False),
         Binding("escape", "app.clear_search", "Clear", show=False),
+        Binding("tab", "app.search_tab", "Complete folder", show=False),
     ]
 
 
@@ -397,11 +460,30 @@ class CommandTable(DataTable):
         Binding("f", "app.toggle_favorite", "Fav"),
         Binding("e", "app.edit", "Edit"),
         Binding("d", "app.delete", "Delete"),
+        Binding("right", "app.dir_open", "Open folder", show=False),
+        Binding("left", "app.dir_up", "Up a folder", show=False),
     ]
 
+    def on_key(self, event) -> None:
+        app = self.app
+        if not app.dir_mode:
+            return
+        search = app.query_one("#search", Input)
+        if event.character and event.character.isprintable() and event.key not in ("enter",):
+            search.insert_text_at_cursor(event.character)
+        elif event.key == "backspace":
+            search.action_delete_left()
+        else:
+            return
+        event.stop()
+        event.prevent_default()
+
     def on_click(self, event) -> None:
-        if getattr(event, "chain", 1) >= 2:  # double-click runs
-            self.app.action_run()
+        if getattr(event, "chain", 1) >= 2:  # double-click: run a command / open a folder
+            if self.app.dir_mode:
+                self.app.action_dir_open(or_cd=True)
+            else:
+                self.app.action_run()
 
 
 # ---------------------------------------------------------------------------
@@ -441,6 +523,7 @@ class CommandVaultApp(App):
     #actions Button { width: 100%; min-width: 4; }
     .-narrow #actions { grid-size: 4; }
     .-tiny #actions { grid-size: 3; }
+    .-dirmode #actions { grid-size: 4; }
     .-short #actions { grid-rows: 1; }
     .-short #detail-cmd { margin: 0; }
     .-short #actions Button { height: 1; border: none; }
@@ -477,6 +560,7 @@ class CommandVaultApp(App):
         Binding("ctrl+n", "add", "Add command", priority=True),
         Binding("ctrl+b", "toggle_sidebar", "Sections", priority=True),
         Binding("ctrl+r", "reload", "Reload", show=False),
+        Binding("ctrl+space,ctrl+@", "browse", "Folders", priority=True),
     ]
 
     def __init__(self) -> None:
@@ -487,6 +571,10 @@ class CommandVaultApp(App):
         self.rows: list[CommandVaultCommand] = []
         self.counts: dict[str, int] = {}
         self.queued_for_shell: str | None = None
+        self.dir_mode = False
+        self.dir_folder: Path | None = None
+        self.dir_rows: list[Path] = []
+        self.pending_cd: Path | None = None  # folder chosen with "cd here"; the shell follows on quit
 
     # -- layout -------------------------------------------------------------
 
@@ -502,7 +590,7 @@ class CommandVaultApp(App):
             with Vertical(id="main"):
                 with Horizontal(id="toolbar"):
                     yield Button("≡", id="toggle-sidebar", tooltip="Show / hide sections (Ctrl+B)")
-                    yield SearchInput(placeholder="Search all commands…   (start with > to run raw text)", id="search")
+                    yield SearchInput(placeholder="Search…   > runs raw text  ·  ./ or ~/ browses folders", id="search", select_on_focus=False)
                     yield Button("+ Add", id="add", variant="primary", tooltip="Add a favourite command (Ctrl+N)")
                 yield Static(id="view-title")
                 yield CommandTable(id="commands", cursor_type="row", zebra_stripes=True)
@@ -519,12 +607,18 @@ class CommandVaultApp(App):
                         yield Button("✎ Edit", id="edit", tooltip="Edit (e)")
                         yield Button("🗑 Delete", id="delete", variant="error", tooltip="Delete (d)")
                         yield Button("＋ Save to vault", id="save-history", variant="primary", tooltip="Save this command into a section")
+                        yield Button("⏎ cd here", id="cd-stay", variant="success", tooltip="Move here and keep Vault open: commands you run next start in this folder (Enter)")
+                        yield Button("⏏ cd & quit", id="cd-exit", tooltip="Close Vault and cd your terminal here")
+                        yield Button("→ Open", id="dir-open", tooltip="Show what's inside (→ / double-click)")
+                        yield Button("← Up", id="dir-up", tooltip="Parent folder (←)")
         yield Footer()
 
-    def on_mount(self) -> None:
-        cwd = os.getcwd().replace(str(Path.home()), "~", 1)
+    def update_subtitle(self) -> None:
         branch = current_git_branch()
-        self.sub_title = f"📁 {cwd}" + (f"  ·  🔀 {branch}" if branch else "")
+        self.sub_title = f"📁 {pretty_path(Path.cwd())}" + (f"  ·  🔀 {branch}" if branch else "")
+
+    def on_mount(self) -> None:
+        self.update_subtitle()
         self.reload_data()
         self.apply_responsive(self.size.width, self.size.height)
         self.query_one(CommandTable).focus()
@@ -590,9 +684,56 @@ class CommandVaultApp(App):
             return f"{section.icon or '📁'} {section.name}", [c for c in self.all_commands if c.source_file == section.path]
         return "🔎 All commands", self.all_commands
 
+    def rebuild_dir_table(self, query: str) -> None:
+        table = self.query_one(CommandTable)
+        prev = self.selected_path()
+        folder, entries, error, needle = list_dir(query)
+        self.dir_folder = folder
+        has_parent = folder.parent != folder and not needle  # typing a filter hides everything unrelated
+        rows: list[Path] = []
+        if has_parent:
+            rows.append(folder.parent)
+        rows.extend(entries)
+        self.dir_rows = rows
+        self.rows = []
+        width = max(20, (table.size.width or self.size.width - 4) - 2)
+        note = error or (f"{len(entries)} matching “{needle}”" if needle else f"{len(entries)} items")
+        hint = "   Enter: cd here · → open · ← up · Tab: complete"
+        line = f"📂 {pretty_path(folder)} — {note}"
+        self.query_one("#view-title", Static).update(escape(clip(line, width - 2) if len(line) + len(hint) > width - 2 else line + hint))
+        name_w = max(10, width - 16)
+        table.clear(columns=True)
+        table.add_column(" ", width=2, key="icon")
+        table.add_column("Name", width=name_w, key="name")
+        table.add_column("Type", width=8, key="type")
+        for idx, path in enumerate(rows):
+            if idx == 0 and has_parent:
+                cells = ["⬆", ".. (parent folder)", "up"]
+            else:
+                try:
+                    is_dir = path.is_dir()
+                except OSError:
+                    is_dir = False
+                cells = ["📁" if is_dir else "📄", clip(path.name + ("/" if is_dir else ""), name_w), "folder" if is_dir else "file"]
+            table.add_row(*(Text(c) for c in cells), key=f"d{idx}")
+        target = 1 if has_parent and len(rows) > 1 else 0
+        if prev is not None and prev in rows:
+            target = rows.index(prev)
+        if rows:
+            table.move_cursor(row=target, animate=False)
+        self.update_detail()
+
     def rebuild_table(self) -> None:
         table = self.query_one(CommandTable)
         query = self.query_one("#search", Input).value.strip()
+        was_dir_mode, self.dir_mode = self.dir_mode, is_dir_query(query)
+        if was_dir_mode != self.dir_mode:
+            self.screen.set_class(self.dir_mode, "-dirmode")
+            self.refresh_bindings()  # footer shows folder keys instead of command keys
+        if self.dir_mode:
+            self.rebuild_dir_table(query)
+            return
+        self.dir_rows = []
         title, commands = self.view_commands()
 
         if query.startswith(">"):
@@ -632,7 +773,7 @@ class CommandVaultApp(App):
             if show_runs:
                 n = self.counts.get(c.key, 0)
                 cells.append(f"{n}×" if n else "")
-            table.add_row(*cells, key=str(idx))
+            table.add_row(*(Text(c) for c in cells), key=str(idx))
 
         if prev is not None:
             for idx, c in enumerate(commands):
@@ -641,18 +782,51 @@ class CommandVaultApp(App):
                     break
         self.update_detail()
 
+    def selected_path(self) -> Path | None:
+        table = self.query_one(CommandTable)
+        if not self.dir_mode or not self.dir_rows or table.row_count == 0:
+            return None
+        row = table.cursor_row
+        return self.dir_rows[row] if 0 <= row < len(self.dir_rows) else None
+
     def selected_command(self) -> CommandVaultCommand | None:
         table = self.query_one(CommandTable)
-        if not self.rows or table.row_count == 0:
+        if self.dir_mode or not self.rows or table.row_count == 0:
             return None
         row = table.cursor_row
         return self.rows[row] if 0 <= row < len(self.rows) else None
 
     def update_detail(self) -> None:
+        dir_buttons = ("cd-exit", "cd-stay", "dir-open", "dir-up")
+        cmd_buttons = ("run", "run-shell", "copy", "fav", "edit", "delete", "save-history")
+        title, cmd, meta = (self.query_one(f"#detail-{x}", Static) for x in ("title", "cmd", "meta"))
+        if self.dir_mode:
+            self.query_one("#detail").display = True
+            for bid in cmd_buttons:
+                self.query_one(f"#{bid}", Button).display = False
+            path = self.selected_path()
+            target = self.cd_target(path)
+            title.update(f"[b]📂 {escape(target.name or str(target))}[/b]" if target else "[b]No folder selected[/b]")
+            if target:
+                quoted = shlex.quote(str(target))
+                cmd.update(escape("cd " + (pretty_path(target) if quoted == str(target) else quoted)))
+            else:
+                cmd.update("")
+            meta.update(
+                "⏎ cd here: stay in Vault, commands you run next start here  ·  ⏏ cd & quit: back to your terminal in this folder"
+                + ("  ·  (file selected → uses its folder)" if path and target != path else "")
+            )
+            is_dir = bool(path and target == path)
+            self.query_one("#cd-exit", Button).display = target is not None
+            self.query_one("#cd-stay", Button).display = target is not None
+            self.query_one("#dir-open", Button).display = is_dir
+            self.query_one("#dir-up", Button).display = bool(self.dir_folder and self.dir_folder.parent != self.dir_folder)
+            return
+        for bid in dir_buttons:
+            self.query_one(f"#{bid}", Button).display = False
         c = self.selected_command()
         detail = self.query_one("#detail")
         detail.display = c is not None or not self.rows
-        title, cmd, meta = (self.query_one(f"#detail-{x}", Static) for x in ("title", "cmd", "meta"))
         stored = bool(c and c.source_file)
         if c is None:
             section = self.current_section()
@@ -701,11 +875,15 @@ class CommandVaultApp(App):
     @on(ListView.Highlighted, "#sections")
     def _section_highlighted(self, event: ListView.Highlighted) -> None:
         # Live preview while arrowing through the sidebar; ignore programmatic index changes.
-        if event.list_view.has_focus and isinstance(event.item, SectionItem) and event.item.key:
+        if event.list_view.has_focus and isinstance(event.item, SectionItem) and event.item.key and event.item.key != FOLDERS:
             self.switch_view(event.item.key)
 
     @on(ListView.Selected, "#sections")
     def _section_selected(self, event: ListView.Selected) -> None:
+        if isinstance(event.item, SectionItem) and event.item.key == FOLDERS:
+            self.query_one("#sidebar").remove_class("-open")
+            self.action_browse()
+            return
         if isinstance(event.item, SectionItem) and event.item.key:
             self.switch_view(event.item.key)
             self.query_one("#sidebar").remove_class("-open")
@@ -722,7 +900,15 @@ class CommandVaultApp(App):
 
     @on(Input.Submitted, "#search")
     def _search_submitted(self) -> None:
-        if self.query_one("#search", Input).value.strip().startswith(">"):
+        value = self.query_one("#search", Input).value.strip()
+        if self.dir_mode:
+            typed = Path(os.path.expanduser(value))
+            if value not in ("./", ".", "~", "~/") and typed.is_dir():
+                self.cd_to(typed.resolve(), exit_app=False)
+            elif self.dir_rows:
+                self.query_one(CommandTable).focus()
+            return
+        if value.startswith(">"):
             self.action_run()
         elif self.rows:
             self.query_one(CommandTable).focus()
@@ -741,12 +927,94 @@ class CommandVaultApp(App):
             "edit": self.action_edit,
             "delete": self.action_delete,
             "save-history": self.action_save_to_vault,
+            "cd-exit": lambda: self.action_cd(exit_app=True),
+            "cd-stay": lambda: self.action_cd(exit_app=False),
+            "dir-open": self.action_dir_open,
+            "dir-up": self.action_dir_up,
         }
         action = actions.get(event.button.id or "")
         if action:
             action()
 
     # -- actions ------------------------------------------------------------
+
+    # -- folder browser ---------------------------------------------------------
+
+    def check_action(self, action: str, parameters) -> bool | None:
+        # In folder mode letters are for filtering, so command shortcuts step aside.
+        if self.dir_mode and action in {"run_in_shell", "copy", "toggle_favorite", "edit", "delete", "focus_search"}:
+            return False
+        return True
+
+    def set_search(self, value: str) -> None:
+        search = self.query_one("#search", Input)
+        search.value = value
+        search.cursor_position = len(value)
+
+    def action_browse(self) -> None:
+        self.set_search("./")
+        self.query_one("#search", Input).focus()
+
+    def cd_target(self, path: Path | None) -> Path | None:
+        if path is None:
+            return self.dir_folder
+        try:
+            return path if path.is_dir() else path.parent
+        except OSError:
+            return path.parent
+
+    def action_dir_open(self, or_cd: bool = False) -> None:
+        if not self.dir_mode:
+            return
+        path = self.selected_path()
+        if path is None:
+            return
+        if path.is_dir():
+            self.set_search(search_path(path))
+            self.query_one(CommandTable).move_cursor(row=0, animate=False)
+        elif or_cd:
+            self.action_cd(exit_app=False)
+
+    def action_dir_up(self) -> None:
+        if self.dir_mode and self.dir_folder and self.dir_folder.parent != self.dir_folder:
+            self.set_search(search_path(self.dir_folder.parent))
+
+    def action_search_tab(self) -> None:
+        if not self.dir_mode:
+            self.screen.focus_next()
+            return
+        path = self.selected_path()
+        if path is None or path == (self.dir_folder.parent if self.dir_folder else None):
+            path = next((p for p in self.dir_rows if p.is_dir() and p != (self.dir_folder.parent if self.dir_folder else None)), None)
+        if path is not None and path.is_dir():
+            self.set_search(search_path(path))
+
+    def action_cd(self, exit_app: bool = True) -> None:
+        target = self.cd_target(self.selected_path())
+        if target is not None:
+            self.cd_to(target, exit_app)
+
+    def cd_to(self, target: Path, exit_app: bool) -> None:
+        if exit_app:
+            self.queue_for_shell(f"cd {shlex.quote(str(target))}")
+            return
+        try:
+            os.chdir(target)
+        except OSError as exc:
+            self.notify(f"Can't open {pretty_path(target)}: {exc}", severity="error")
+            return
+        self.pending_cd = target
+        self.update_subtitle()
+        self.set_search("")
+        self.query_one(CommandTable).focus()
+        self.notify(f"📂 Now in {pretty_path(target)} — pick a command to run here. Your terminal follows when you quit.")
+
+    def queue_for_shell(self, text: str) -> None:
+        """Hand a command to the parent shell (via the `vault` shell function) and quit."""
+        CMD_BUFFER.parent.mkdir(parents=True, exist_ok=True)
+        CMD_BUFFER.write_text(text + "\n", encoding="utf-8")
+        self.queued_for_shell = text
+        self.exit()
 
     def action_focus_search(self) -> None:
         self.query_one("#search", Input).focus()
@@ -792,6 +1060,9 @@ class CommandVaultApp(App):
         )
 
     def action_run(self) -> None:
+        if self.dir_mode:
+            self.action_cd(exit_app=False)
+            return
         c = self.selected_command()
         if c and SHELL_ONLY_RE.match(c.cmd):
             # `cd`, `export`… do nothing in a child process — hand them to the user's shell.
@@ -817,13 +1088,12 @@ class CommandVaultApp(App):
     def action_run_in_shell(self) -> None:
         def queue(c: CommandVaultCommand, text: str) -> None:
             def go() -> None:
-                CMD_BUFFER.parent.mkdir(parents=True, exist_ok=True)
-                CMD_BUFFER.write_text(text + "\n", encoding="utf-8")
                 if c.source_file:
                     record_usage(c)
                 append_to_shell_history(text)
-                self.queued_for_shell = text
-                self.exit()
+                # if the user picked a folder with "cd here", run the command from there too
+                prefix = f"cd {shlex.quote(str(self.pending_cd))}\n" if self.pending_cd else ""
+                self.queue_for_shell(prefix + text)
 
             self.confirm_if_dangerous(c, text, go)
 
@@ -910,6 +1180,11 @@ class CommandVaultApp(App):
 def run_tui() -> int:
     app = CommandVaultApp()
     app.run()
+    if not app.queued_for_shell and app.pending_cd:
+        # "cd here" was used: move the user's terminal there on quit, like the classic UI
+        app.queued_for_shell = f"cd {shlex.quote(str(app.pending_cd))}"
+        CMD_BUFFER.parent.mkdir(parents=True, exist_ok=True)
+        CMD_BUFFER.write_text(app.queued_for_shell + "\n", encoding="utf-8")
     if app.queued_for_shell:
-        print(f"⏎ {app.queued_for_shell}")
+        print(f"⏎ {app.queued_for_shell.splitlines()[-1]}")
     return 0
