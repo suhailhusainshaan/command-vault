@@ -100,8 +100,8 @@ def add_from_history() -> int:
     return append_command(group, name, selected, "", tags, dangerous)
 
 def edit_group(group: str | None) -> int:
+    from .db import load_config
     editor = os.environ.get("EDITOR") or str(load_config().get("editor", "vim")).replace("${EDITOR:-", "").rstrip("}")
-    from .db import load_config  # Late import to prevent circularity if needed, though clean
     if group:
         path = COMMANDS_DIR / f"{slugify(group)}.yaml"
         if not path.exists():
@@ -128,3 +128,217 @@ def delete_command(command: CommandVaultCommand) -> None:
     write_yaml(command.source_file, data)
     console.print(f"[green]Deleted '{command.name}'.[/green]")
     time.sleep(1)
+
+
+# ---------------------------------------------------------------------------
+# Non-interactive helpers used by the mouse-driven TUI (tui.py).
+# They raise ValueError with a user-facing message instead of printing.
+# ---------------------------------------------------------------------------
+
+from dataclasses import dataclass
+import sqlite3
+
+
+@dataclass
+class Section:
+    name: str
+    icon: str
+    path: Path
+    count: int
+
+
+def list_sections() -> list[Section]:
+    COMMANDS_DIR.mkdir(parents=True, exist_ok=True)
+    sections: list[Section] = []
+    for path in sorted(COMMANDS_DIR.glob("*.yaml")):
+        data = load_yaml(path, {})
+        if not isinstance(data, dict):
+            continue
+        items = [c for c in data.get("commands") or [] if isinstance(c, dict) and c.get("name") and c.get("cmd")]
+        sections.append(
+            Section(
+                name=str(data.get("group") or path.stem.title()),
+                icon=str(data.get("icon") or "").strip(),
+                path=path,
+                count=len(items),
+            )
+        )
+    sections.sort(key=lambda s: s.name.lower())
+    return sections
+
+
+def _find_index(items: list, command: CommandVaultCommand) -> int | None:
+    for idx, item in enumerate(items):
+        if isinstance(item, dict) and item.get("name") == command.name and item.get("cmd") == command.cmd:
+            return idx
+    for idx, item in enumerate(items):
+        if isinstance(item, dict) and item.get("name") == command.name:
+            return idx
+    return None
+
+
+def _rename_usage_key(old_key: str, new_key: str) -> None:
+    from .models import DB_PATH
+    if old_key == new_key or not DB_PATH.exists():
+        return
+    try:
+        with sqlite3.connect(DB_PATH) as db:
+            db.execute("DELETE FROM command_usage WHERE command_key = ? AND EXISTS (SELECT 1 FROM command_usage WHERE command_key = ?)", (new_key, old_key))
+            db.execute("UPDATE command_usage SET command_key = ? WHERE command_key = ?", (new_key, old_key))
+            db.commit()
+    except sqlite3.Error:
+        pass
+
+
+def save_command(section: Section, fields: dict[str, Any], original: CommandVaultCommand | None = None) -> None:
+    """Create a command in `section`, or update `original` (possibly moving it)."""
+    from .db import load_favorites, save_favorites
+
+    name = str(fields.get("name", "")).strip()
+    cmd = str(fields.get("cmd", "")).strip()
+    if not name or not cmd:
+        raise ValueError("Name and command are required.")
+
+    item: dict[str, Any] = {"name": name, "cmd": cmd}
+    if str(fields.get("description", "")).strip():
+        item["description"] = str(fields["description"]).strip()
+    tags = [t.strip() for t in str(fields.get("tags", "")).split(",") if t.strip()]
+    if tags:
+        item["tags"] = tags
+    if fields.get("dangerous"):
+        item["dangerous"] = True
+
+    old_path = original.source_file if original and original.source_file and original.source_file.exists() else None
+    old_data: dict[str, Any] | None = None
+    old_idx: int | None = None
+    if old_path and original:
+        old_data = load_yaml(old_path, {})
+        old_data.setdefault("commands", [])
+        old_idx = _find_index(old_data["commands"], original)
+        if old_idx is not None:
+            # keep keys the form doesn't manage (aliases, custom fields...)
+            managed = {"name", "cmd", "description", "tags", "dangerous", "favorite"}
+            for key, value in old_data["commands"][old_idx].items():
+                if key not in managed:
+                    item[key] = value
+
+    same_file = old_path is not None and old_idx is not None and old_path.resolve() == section.path.resolve()
+    if same_file:
+        assert old_data is not None and old_idx is not None
+        if any(i != old_idx and isinstance(c, dict) and c.get("name") == name for i, c in enumerate(old_data["commands"])):
+            raise ValueError(f"'{name}' already exists in {section.name}.")
+        old_data["commands"][old_idx] = item
+        write_yaml(section.path, old_data)
+    else:
+        data = load_yaml(section.path, {"group": section.name, "icon": section.icon, "commands": []})
+        data.setdefault("commands", [])
+        if any(isinstance(c, dict) and c.get("name") == name for c in data["commands"]):
+            raise ValueError(f"'{name}' already exists in {section.name}.")
+        data["commands"].append(item)
+        write_yaml(section.path, data)
+        if old_data is not None and old_idx is not None and old_path is not None:
+            old_data["commands"].pop(old_idx)
+            write_yaml(old_path, old_data)
+
+    new_key = f"{section.name}::{name}"
+    favorites = load_favorites()
+    if original:
+        favorites.discard(original.key)
+        _rename_usage_key(original.key, new_key)
+    if fields.get("favorite"):
+        favorites.add(new_key)
+    else:
+        favorites.discard(new_key)
+    save_favorites(favorites)
+
+
+def remove_command(command: CommandVaultCommand) -> None:
+    from .db import load_favorites, save_favorites
+
+    if not command.source_file or not command.source_file.exists():
+        raise ValueError("This command is not stored in a section file.")
+    data = load_yaml(command.source_file, {})
+    items = data.get("commands") or []
+    idx = _find_index(items, command)
+    if idx is None:
+        raise ValueError("Command not found in its section file.")
+    items.pop(idx)
+    data["commands"] = items
+    write_yaml(command.source_file, data)
+    favorites = load_favorites()
+    if command.key in favorites:
+        favorites.discard(command.key)
+        save_favorites(favorites)
+
+
+def set_favorite(command: CommandVaultCommand, value: bool) -> None:
+    from .db import load_favorites, save_favorites
+
+    favorites = load_favorites()
+    if value:
+        favorites.add(command.key)
+    else:
+        favorites.discard(command.key)
+        # a `favorite: true` flag in YAML would otherwise keep it starred
+        if command.source_file and command.source_file.exists():
+            data = load_yaml(command.source_file, {})
+            idx = _find_index(data.get("commands") or [], command)
+            if idx is not None and data["commands"][idx].pop("favorite", None) is not None:
+                write_yaml(command.source_file, data)
+    save_favorites(favorites)
+
+
+def create_section(name: str, icon: str = "") -> Section:
+    name = name.strip()
+    if not name:
+        raise ValueError("Section name is required.")
+    if any(s.name.lower() == name.lower() for s in list_sections()):
+        raise ValueError(f"Section '{name}' already exists.")
+    base = slugify(name)
+    path = COMMANDS_DIR / f"{base}.yaml"
+    n = 2
+    while path.exists():
+        path = COMMANDS_DIR / f"{base}-{n}.yaml"
+        n += 1
+    write_yaml(path, {"group": name, "icon": icon.strip(), "commands": []})
+    return Section(name=name, icon=icon.strip(), path=path, count=0)
+
+
+def update_section(section: Section, name: str, icon: str) -> Section:
+    from .db import load_favorites, save_favorites
+
+    name = name.strip()
+    if not name:
+        raise ValueError("Section name is required.")
+    if name.lower() != section.name.lower() and any(s.name.lower() == name.lower() for s in list_sections()):
+        raise ValueError(f"Section '{name}' already exists.")
+    data = load_yaml(section.path, {})
+    data["group"] = name
+    data["icon"] = icon.strip()
+    data.setdefault("commands", [])
+    # keep group/icon/commands at the top of the file
+    ordered = {"group": data.pop("group"), "icon": data.pop("icon"), **data}
+    write_yaml(section.path, ordered)
+    if name != section.name:
+        favorites = load_favorites()
+        for item in ordered["commands"] or []:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            old_key, new_key = f"{section.name}::{item['name']}", f"{name}::{item['name']}"
+            if old_key in favorites:
+                favorites.discard(old_key)
+                favorites.add(new_key)
+            _rename_usage_key(old_key, new_key)
+        save_favorites(favorites)
+    return Section(name=name, icon=icon.strip(), path=section.path, count=section.count)
+
+
+def delete_section(section: Section) -> None:
+    from .db import load_favorites, save_favorites
+
+    if section.path.exists():
+        section.path.unlink()
+    favorites = load_favorites()
+    kept = {key for key in favorites if not key.startswith(f"{section.name}::")}
+    if kept != favorites:
+        save_favorites(kept)

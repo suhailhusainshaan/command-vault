@@ -103,8 +103,20 @@ rm -rf ~/.command-vault
 ### Launch Command Vault
 
 ```bash
-vault
+vault            # mouse-friendly full-screen UI (default)
+vault --classic  # the original keyboard-only picker
 ```
+
+The default UI is fully clickable and adapts to the terminal size:
+
+| Area | What you can click |
+|---|---|
+| **Sidebar** | All / ★ Favorites / ⏱ Recents / ⌛ Shell history, then your sections. `+ Section` creates one, `✎ Edit` renames, re-icons or deletes the selected one. On narrow terminals the sidebar folds away behind `≡` (Ctrl+B). |
+| **Command list** | Click a row to preview it, double-click (or Enter) to run it. Searching from the top bar covers all sections; start with `>` to run raw text. |
+| **Action buttons** | ▶ Run · ⏎ Shell (closes Vault and runs it in *your* shell, which `cd`/`export` need and get automatically) · ⧉ Copy · ★ Fav · ✎ Edit · 🗑 Delete · ＋ Save to vault (for shell-history entries). |
+| **+ Add** | A form: pick a section (or create a new one inline), name, command, description, tags, favorite, "ask before running". `{{placeholders}}` become input boxes with a live preview when you run or copy. |
+
+Keyboard still works everywhere: `/` search, `Ctrl+N` add, `e` edit, `f` favorite, `c` copy, `s` run in shell, `d` delete, `Ctrl+Q` quit.
 
 Opens the main menu with all your command groups.
 
@@ -122,6 +134,7 @@ Opens the main menu with all your command groups.
 | `Ctrl+F` | Open Favorites view |
 | `Ctrl+R` | Open Recents view |
 | `Ctrl+C` | Copy command to clipboard (no run) |
+| `Ctrl+Enter` / `Ctrl+J` | Run typed search text as a raw command |
 | `Ctrl+W` | Open Workflows |
 | `Ctrl+P` | Switch workspace profile |
 | `Ctrl+Q` / `Esc` | Go back / Quit |
@@ -144,6 +157,30 @@ Press `/` from anywhere to open global fuzzy search.
 ```
 
 Search works across command names, descriptions, tags, and group names simultaneously.
+
+### Running Custom Commands Quickly
+
+From the main search screen, type any shell command and run it directly:
+
+```bash
+git status
+```
+
+Press `Ctrl+Enter` or `Ctrl+J` to run the typed text as a raw command without selecting the `Run raw` row.
+
+You can also force raw-command mode by prefixing the command with `>`:
+
+```bash
+>php artisan serve
+```
+
+In raw-command mode, `Enter` runs exactly the command after `>`. Command output stays visible and Command Vault keeps the existing `Press any key to continue...` pause after the command exits.
+
+For direct shell usage:
+
+```bash
+vault -- git status
+```
 
 ---
 

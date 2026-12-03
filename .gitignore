@@ -17,3 +17,5 @@ favorites.json
 # OS metadata
 .DS_Store
 Thumbs.db
+commands/ra.yaml
+commands/alias.yaml

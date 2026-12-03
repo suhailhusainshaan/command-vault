@@ -392,7 +392,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="store_true", help="Print Command Vault version")
     parser.add_argument("--setup", action="store_true", help="Initialize Command Vault storage")
     parser.add_argument("--group", help="Open a command group")
-    sub = parser.add_subparsers(dest="command")
+    parser.add_argument("--classic", action="store_true", help="Use the old keyboard-only picker instead of the mouse UI")
+    sub =parser.add_subparsers(dest="command")
 
     run_parser = sub.add_parser("run", help="Run a command by name or command text")
     run_parser.add_argument("name", nargs="?", help="Command name or alias")
@@ -417,6 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("groups", help="List command groups")
     sub.add_parser("recents", help="Open recent commands")
+    sub.add_parser("ui", help="Open the mouse-friendly full-screen UI (default)")
     sub.add_parser("favorites", help="Open favorite commands")
     sub.add_parser("keybind", help="Set up keyboard shortcut to launch Command Vault")
     return parser
@@ -480,5 +482,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if status == GO_BACK else status
     if args.command == "keybind":
         return setup_keybind()
+    if args.command == "ui" or not args.classic:
+        try:
+            from .tui import run_tui
+        except ModuleNotFoundError as exc:
+            console.print(f"[yellow]Mouse UI unavailable ({exc.name} not installed) — using classic UI.[/yellow]")
+            console.print("[dim]Install with: ~/.command-vault/.venv/bin/python -m pip install textual[/dim]")
+        else:
+            return run_tui()
     status = search_home(commands)
     return 0 if status == GO_BACK else status
